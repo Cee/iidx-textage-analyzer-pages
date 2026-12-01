@@ -71,6 +71,8 @@
   let NPS_DATA = null; // { alph, sp: string[], dp: string[] }
   let NPS_LUT = null; // Int8Array(128) mapping charCode -> 0..90
   let npsLoadPromise = null;
+  let SIM_AXES = { sp: [], dp: [] }; // [{ label, w, spec }]
+  let SIM_LUT = null; // Int8Array(128) mapping charCode -> 0..90
   let bplSvgUid = 0;
   let cpDomain = { min: 0, max: 100, preCpList: [], bins: 32 };
   let cpBarReady = false;
@@ -116,6 +118,19 @@
     sortDir: -1,
     tablePage: 1,
     tablePageSize: 100,
+
+    // Similar Chart Recommendation state
+    simTargetByMode: { sp: null, dp: null },
+    simBand: 'same', // 'easier' | 'same' | 'harder'
+    simBalance: 'balanced', // 'balanced' | 'pattern' | 'diff'
+    simSameLevel: false,
+    simLampMode: 'all', // 'all' | 'unclear' | 'unplayed'
+    simSearch: '',
+    simInsExpanded: false,
+    simCompareId: null,
+    simCompareMode: null,
+    simCompareEnabled: true,
+    insHistory: [], // [{ mode, id }] when navigating between similar charts
 
     // CSV Analyzer state
     csvRawText: null,
@@ -310,6 +325,10 @@
         csvHistLevel: state.csvHistLevel,
         csvHistSort: state.csvHistSort,
         inspectorCurveTab: state.inspectorCurveTab,
+        simBand: state.simBand,
+        simBalance: state.simBalance,
+        simSameLevel: !!state.simSameLevel,
+        simLampMode: state.simLampMode,
         levelsByMode: { sp: levelsPayload.sp, dp: levelsPayload.dp },
         levelMulti: levelsPayload.levelMulti,
       };
@@ -339,7 +358,7 @@
 
   function loadUiPrefs() {
     const validGauges = new Set(['ec', 'nc', 'hc', 'exhc']);
-    const validViews = new Set(['board', 'table', 'delta', 'opt']);
+    const validViews = new Set(['board', 'table', 'delta', 'opt', 'similar']);
     const validDiffs = new Set(DIFF_LET);
     const validTiers = new Set(TIER_ORDER_12);
     const validCsvSec = new Set(['overview', 'grip', 'coach', 'lamps', 'songs', 'history']);
@@ -447,6 +466,18 @@
       if (obj.inspectorCurveTab === 'bpl' || obj.inspectorCurveTab === 'pressure') {
         state.inspectorCurveTab = obj.inspectorCurveTab;
       }
+      if (obj.simBand === 'easier' || obj.simBand === 'same' || obj.simBand === 'harder') {
+        state.simBand = obj.simBand;
+      }
+      if (obj.simBalance === 'balanced' || obj.simBalance === 'pattern' || obj.simBalance === 'diff') {
+        state.simBalance = obj.simBalance;
+      }
+      if (typeof obj.simSameLevel === 'boolean') {
+        state.simSameLevel = obj.simSameLevel;
+      }
+      if (obj.simLampMode === 'all' || obj.simLampMode === 'unclear' || obj.simLampMode === 'unplayed') {
+        state.simLampMode = obj.simLampMode;
+      }
       if (obj.levelsByMode) {
         applySavedLevelsObj(obj.levelsByMode, obj.levelMulti);
       } else if (typeof obj.levelMulti === 'boolean') {
@@ -551,6 +582,317 @@
     return { bins, totalSec: len, totalNotes: notesRef, avgNps, peakNps, peakSec, maxScore, aaaScore };
   }
 
+  function normalizeSongTitle(t) {
+    return String(t || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function parseBpmEst(bpmStr) {
+    const nums = String(bpmStr || '').match(/\d+(?:\.\d+)?/g);
+    if (!nums || !nums.length) return 150;
+    const v = Number(nums[nums.length - 1]);
+    return Number.isFinite(v) && v >= 40 ? Math.max(60, Math.min(320, v)) : 150;
+  }
+
+  const SIM_LOG_BPM_MIN = Math.log2(60);
+  const SIM_LOG_BPM_SPAN = Math.log2(320) - SIM_LOG_BPM_MIN;
+  const GAUGE_CLEAR_RANK = { ec: 3, nc: 4, hc: 5, exhc: 6 };
+
+  function initSimData(rawSim) {
+    const hasPacked = !!(rawSim && typeof rawSim.alph === 'string' && Array.isArray(rawSim.spAxes) && Array.isArray(rawSim.dpAxes));
+    let maxQ = 90;
+    if (hasPacked) {
+      const lut = new Int8Array(128);
+      lut.fill(-1);
+      for (let i = 0; i < rawSim.alph.length; i++) {
+        const cc = rawSim.alph.charCodeAt(i);
+        if (cc < 128) lut[cc] = i;
+      }
+      SIM_LUT = lut;
+      maxQ = Math.max(1, rawSim.alph.length - 1);
+      SIM_AXES.sp = rawSim.spAxes.map(([label, wInt, spec]) => ({ label, w: wInt / 100, spec: spec === 1 }));
+      SIM_AXES.dp = rawSim.dpAxes.map(([label, wInt, spec]) => ({ label, w: wInt / 100, spec: spec === 1 }));
+    } else {
+      // Defensive fallback using 8-axis radar if sim profiles are absent
+      SIM_LUT = null;
+      SIM_AXES.sp = RADAR_CFG.sp.labels.map((l, i) => ({ label: l.split('/')[0], w: i >= 4 ? 1.55 : 1.2, spec: i >= 4 }));
+      SIM_AXES.dp = RADAR_CFG.dp.labels.map((l, i) => ({ label: l.split('/')[0], w: i >= 3 ? 1.55 : 1.2, spec: i >= 3 }));
+    }
+
+    for (const mode of ['sp', 'dp']) {
+      const ds = DATASETS[mode];
+      const axes = SIM_AXES[mode];
+      const nAxes = axes.length;
+      const encArr = hasPacked ? rawSim[mode] : null;
+      for (let idx = 0; idx < ds.length; idx++) {
+        const c = ds[idx];
+        const vec = new Float32Array(nAxes);
+        let bpmNorm = (Math.log2(parseBpmEst(c.bpm)) - SIM_LOG_BPM_MIN) / SIM_LOG_BPM_SPAN;
+        let chordRatio = 0.45;
+        const enc = encArr ? encArr[idx] : '';
+        if (hasPacked && enc && enc.length >= nAxes + 2) {
+          for (let i = 0; i < nAxes; i++) {
+            const cc = enc.charCodeAt(i);
+            const q = cc < 128 ? SIM_LUT[cc] : 0;
+            vec[i] = q > 0 ? q / maxQ : 0;
+          }
+          const bcc = enc.charCodeAt(nAxes);
+          const ccc = enc.charCodeAt(nAxes + 1);
+          const bq = bcc < 128 ? SIM_LUT[bcc] : -1;
+          const cq = ccc < 128 ? SIM_LUT[ccc] : -1;
+          if (bq >= 0) bpmNorm = bq / maxQ;
+          if (cq >= 0) chordRatio = cq / maxQ;
+        } else {
+          for (let i = 0; i < nAxes; i++) {
+            vec[i] = Math.max(0, Math.min(1, (c.radar[i] || 0) / 100));
+          }
+        }
+        let maxCore = 0, maxSpec = 0;
+        for (let i = 0; i < nAxes; i++) {
+          if (axes[i].spec) {
+            if (vec[i] > maxSpec) maxSpec = vec[i];
+          } else {
+            if (vec[i] > maxCore) maxCore = vec[i];
+          }
+        }
+        c.simVec = vec;
+        c.bpmNorm = Math.max(0, Math.min(1, bpmNorm));
+        c.bpmEst = Math.round(60 * Math.pow(320 / 60, c.bpmNorm));
+        c.chordRatio = Math.max(0, Math.min(1, chordRatio));
+        c.simMaxCore = maxCore;
+        c.simMaxSpec = maxSpec;
+      }
+    }
+  }
+
+  function curveCosineSim(a, b) {
+    if (!a || !b || !a.length || !b.length) return 0.5;
+    const n = Math.min(a.length, b.length);
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < n; i++) {
+      dot += a[i] * b[i];
+      na += a[i] * a[i];
+      nb += b[i] * b[i];
+    }
+    return (na > 0 && nb > 0) ? dot / Math.sqrt(na * nb) : 0.5;
+  }
+
+  function findSimilarCharts(target, opts) {
+    if (!target || !target.simVec) return { items: [], sigma: 2.0, gauge: 'hc' };
+    const mode = target.mode;
+    const axes = SIM_AXES[mode];
+    const nAxes = axes.length;
+    const gauge = (opts && opts.gauge) || state.gauge || 'hc';
+    const band = (opts && opts.band) || 'same'; // 'easier' | 'same' | 'harder'
+    const balance = (opts && opts.balance) || 'balanced'; // 'balanced' | 'pattern' | 'diff'
+    const sameLevel = !!(opts && opts.sameLevel);
+    const scope = (opts && opts.scope) || state.scope || 'ac';
+    const lampMode = (opts && opts.lampMode) || 'all'; // 'all' | 'unclear' | 'unplayed'
+    const limit = (opts && opts.limit) || 12;
+
+    const sKey = 's_' + gauge;
+    const tS = target[sKey];
+    const tNorm = target.normTitle;
+    const ds = DATASETS[mode];
+    const hasLampData = !!(state.csvReport && state.csvReport.mode === mode);
+    const reqLampRank = GAUGE_CLEAR_RANK[gauge] || 5;
+
+    // 1. Base eligible pool (excluding exact same song) for adaptive local CP bandwidth
+    const maxLvDelta = sameLevel ? 0 : (target.lv <= 2 ? 2 : 1);
+    const pool = [];
+    const absDists = [];
+    for (let i = 0; i < ds.length; i++) {
+      const c = ds[i];
+      if (!c.simVec) continue;
+      if (scope === 'ac' && !c.ac) continue;
+      if (c.tag === target.tag || c.normTitle === tNorm) continue;
+      if (Math.abs(c.lv - target.lv) > maxLvDelta) continue;
+      pool.push(c);
+      absDists.push(Math.abs(c[sKey] - tS));
+    }
+    if (!pool.length) return { items: [], sigma: 2.0, gauge };
+
+    absDists.sort((a, b) => a - b);
+    const d55 = absDists[Math.min(absDists.length - 1, 55)] || 2.0;
+    const sigma = Math.max(1.1, Math.min(10.0, d55 * 1.25));
+
+    const targetOffset = band === 'easier' ? -1.4 * sigma : (band === 'harder' ? 1.4 * sigma : 0);
+    const effSigma = sigma * (balance === 'diff' ? 0.72 : (balance === 'pattern' ? 1.45 : 1.0));
+    const maxWin = sigma * (balance === 'pattern' ? 4.4 : (balance === 'diff' ? 2.4 : 3.4));
+    const wPat = balance === 'pattern' ? 0.82 : (balance === 'diff' ? 0.48 : 0.66);
+    const wDiff = 1 - wPat;
+
+    const tVec = target.simVec;
+    const tTags = target.tags.filter((t) => t !== '地力');
+    const tTagSet = new Set(tTags);
+    const tG0 = target.s_nc - target.s_ec;
+    const tG1 = target.s_hc - target.s_nc;
+    const tG2 = target.s_exhc - target.s_hc;
+    const gDen = Math.max(4.0, sigma * 3.0);
+    const coreThresh = Math.max(0.08, (target.simMaxCore || 0) * 0.36);
+    const specThresh = Math.max(0.28, (target.simMaxSpec || 0) * 0.45);
+
+    const scorePool = (winMul, relaxDirection) => {
+      const win = maxWin * winMul;
+      const scored = [];
+      for (let p = 0; p < pool.length; p++) {
+        const c = pool[p];
+        if (hasLampData && lampMode !== 'all') {
+          const rec = state.csvReport.recordMap.get(c.id);
+          if (lampMode === 'unplayed' && rec && rec.lampRank > 0) continue;
+          if (lampMode === 'unclear' && rec && rec.lampRank >= reqLampRank) continue;
+        }
+        const dCp = c[sKey] - tS;
+        if (!relaxDirection) {
+          if (band === 'easier' && dCp >= -0.05) continue;
+          if (band === 'harder' && dCp <= 0.05) continue;
+        }
+        const effDiff = dCp - targetOffset;
+        if (Math.abs(effDiff) > win) continue;
+
+        const cVec = c.simVec;
+        let numMin = 0, denMax = 0, dot = 0, na = 0, nb = 0;
+        let top1Idx = -1, top1Val = 0, top2Idx = -1, top2Val = 0, top3Idx = -1, top3Val = 0;
+
+        for (let i = 0; i < nAxes; i++) {
+          const ax = axes[i];
+          const w = ax.w;
+          const a = tVec[i];
+          const b = cVec[i];
+          const mn = a < b ? a : b;
+          const mx = a > b ? a : b;
+          numMin += w * mn;
+          denMax += w * mx;
+          dot += w * a * b;
+          na += w * a * a;
+          nb += w * b * b;
+
+          const thresh = ax.spec ? specThresh : coreThresh;
+          if (mn >= thresh && mx > 1e-6) {
+            const sc = (ax.spec ? 1.22 : 1.0) * mn * (mn / mx);
+            if (sc > top1Val) {
+              top3Idx = top2Idx; top3Val = top2Val;
+              top2Idx = top1Idx; top2Val = top1Val;
+              top1Idx = i; top1Val = sc;
+            } else if (sc > top2Val) {
+              top3Idx = top2Idx; top3Val = top2Val;
+              top2Idx = i; top2Val = sc;
+            } else if (sc > top3Val) {
+              top3Idx = i; top3Val = sc;
+            }
+          }
+        }
+
+        const ruz = denMax > 1e-6 ? numMin / denMax : 0;
+        const cos = (na > 1e-6 && nb > 1e-6) ? dot / Math.sqrt(na * nb) : 0;
+        const patCore = 0.72 * ruz + 0.28 * cos;
+
+        // Texture & structural similarity (BPM, chord density, 32-bin curve, 4-gauge profile)
+        const dBpmLog = (c.bpmNorm - target.bpmNorm) * SIM_LOG_BPM_SPAN;
+        const bpmSim = Math.exp(-Math.pow(dBpmLog / 0.35, 2));
+        const chSim = Math.exp(-Math.pow((c.chordRatio - target.chordRatio) / 0.22, 2));
+        const cCos = Math.max(0, (curveCosineSim(target.curve, c.curve) - 0.5) / 0.5);
+        const gDiff = (
+          Math.abs((c.s_nc - c.s_ec) - tG0)
+          + Math.abs((c.s_hc - c.s_nc) - tG1)
+          + 0.5 * Math.abs((c.s_exhc - c.s_hc) - tG2)
+        ) / gDen;
+        const gaugeShapeSim = Math.exp(-gDiff * gDiff);
+        const texSim = 0.32 * bpmSim + 0.28 * chSim + 0.20 * cCos + 0.20 * gaugeShapeSim;
+
+        // Semantic tag consistency
+        let tagSim = patCore;
+        const cTags = c.tags.filter((t) => t !== '地力');
+        if (tTags.length > 0 || cTags.length > 0) {
+          let inter = 0;
+          for (let j = 0; j < cTags.length; j++) {
+            if (tTagSet.has(cTags[j])) inter++;
+          }
+          const uni = tTags.length + cTags.length - inter;
+          tagSim = uni > 0 ? inter / uni : 1;
+        }
+
+        const patSim = 0.68 * patCore + 0.20 * texSim + 0.12 * tagSim;
+        const diffProx = Math.exp(-0.5 * Math.pow(effDiff / effSigma, 2));
+        const lvMul = c.lv === target.lv ? 1.0 : 0.96;
+        const rankScore = Math.pow(Math.max(0.01, patSim), wPat) * Math.pow(Math.max(0.01, diffProx), wDiff) * lvMul;
+
+        const reasons = [];
+        if (top1Idx >= 0) reasons.push(axes[top1Idx].label);
+        if (top2Idx >= 0) reasons.push(axes[top2Idx].label);
+        if (top3Idx >= 0) reasons.push(axes[top3Idx].label);
+        if (!reasons.length) reasons.push('综合地力');
+
+        // Concise texture comparison hint for full view
+        const bpmDelta = (c.bpmEst || 150) - (target.bpmEst || 150);
+        const lkDelta = c.lastKill - target.lastKill;
+        let diffNote = '';
+        if (Math.abs(bpmDelta) <= 10) diffNote = 'BPM相近';
+        else diffNote = bpmDelta > 0 ? `BPM +${bpmDelta}` : `BPM ${bpmDelta}`;
+        if (Math.abs(lkDelta) >= 0.30) {
+          diffNote += lkDelta > 0 ? ' · 尾杀更强' : ' · 尾杀略缓';
+        }
+
+        scored.push({
+          chart: c,
+          patSim,
+          diffProx,
+          rankScore,
+          dCp,
+          reasons,
+          diffNote,
+        });
+      }
+      scored.sort((a, b) => b.rankScore - a.rankScore);
+      const seen = new Set();
+      const out = [];
+      for (let i = 0; i < scored.length; i++) {
+        const item = scored[i];
+        const k = item.chart.normTitle;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(item);
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+
+    let items = scorePool(1.0, false);
+    if (items.length < Math.min(limit, 4)) {
+      items = scorePool(2.2, false);
+    }
+    if (!items.length && band !== 'same') {
+      items = scorePool(2.6, true);
+    }
+    return { items, sigma, gauge };
+  }
+
+  function searchChartsByQuery(mode, query, scope, limit = 12) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return [];
+    const ds = DATASETS[mode] || [];
+    const matches = [];
+    const sKey = 's_' + (state.gauge || 'hc');
+    for (let i = 0; i < ds.length; i++) {
+      const c = ds[i];
+      if (scope === 'ac' && !c.ac) continue;
+      const tLow = c.normTitle;
+      const aLow = (c.artist || '').toLowerCase();
+      const dLow = c.diff.toLowerCase();
+      let score = 0;
+      if (tLow === q) score = 1000;
+      else if (tLow.startsWith(q)) score = 700;
+      else if (tLow.includes(q)) score = 450;
+      else if ((tLow + ' ' + dLow).includes(q)) score = 380;
+      else if (aLow.includes(q)) score = 220;
+      else continue;
+      // Prefer higher level / standard SPA/SPL when scores tie
+      score += c.lv * 8 + (c.dChar === 'A' ? 5 : (c.dChar === 'L' ? 4 : (c.dChar === 'H' ? 2 : 0)));
+      matches.push({ c, score, cp: c[sKey] });
+    }
+    matches.sort((a, b) => (b.score - a.score) || (b.cp - a.cp));
+    return matches.slice(0, limit).map((m) => m.c);
+  }
+
   function unpackCharts(rawArr, mode) {
     const pref = mode === 'sp' ? 'SP' : 'DP';
     const tiers = P.tiers;
@@ -568,6 +910,7 @@
         verCode: (P.verCodes && P.verCodes[verIdx]) || '',
         ver: P.vers[verIdx],
         title: s[2],
+        normTitle: normalizeSongTitle(s[2]),
         artist: s[3],
         diff,
         dChar,
@@ -1498,6 +1841,7 @@
     if (state.view === 'board') renderBoard(list);
     else if (state.view === 'table') renderTable(list);
     else if (state.view === 'delta') renderDelta(list);
+    else if (state.view === 'similar') renderSimilarView(list);
     else if (activeExplorerMode() === 'dp') renderDpOptionView(list);
     else renderSpOptionView(list);
   }
@@ -2056,7 +2400,367 @@
     });
   }
 
-  function renderRadarSvg(vals, mode, baselineRing) {
+  function formatDeltaCp(dCp) {
+    if (Math.abs(dCp) < 0.05) return { text: '±0.0', cls: 'sim-dcp-eq' };
+    if (dCp < 0) return { text: dCp.toFixed(1), cls: 'sim-dcp-lo' };
+    return { text: '+' + dCp.toFixed(1), cls: 'sim-dcp-hi' };
+  }
+
+  function simPctClass(pct) {
+    if (pct >= 80) return 'sim-pct-hi';
+    if (pct >= 68) return 'sim-pct-mid';
+    return 'sim-pct-lo';
+  }
+
+  function resolveSimilarTarget(mode, fallbackList) {
+    const map = CHART_BY_ID[mode];
+    const savedId = state.simTargetByMode[mode];
+    if (savedId && map.has(savedId)) return map.get(savedId);
+    if (state.selectedId && map.has(state.selectedId)) {
+      state.simTargetByMode[mode] = state.selectedId;
+      return map.get(state.selectedId);
+    }
+    if (fallbackList && fallbackList.length) {
+      const gKey = 's_' + state.gauge;
+      const top = [...fallbackList].sort((a, b) => b[gKey] - a[gKey])[0];
+      if (top) {
+        state.simTargetByMode[mode] = top.id;
+        return top;
+      }
+    }
+    const ds = DATASETS[mode] || [];
+    const first = ds.find((c) => c.ac && c.lv === 12) || ds[0] || null;
+    if (first) state.simTargetByMode[mode] = first.id;
+    return first;
+  }
+
+  function renderSimilarView(list) {
+    const mode = activeExplorerMode();
+    const isDp = mode === 'dp';
+    const main = document.getElementById('main-panel');
+    const gauge = state.gauge || 'hc';
+    const gUpper = gauge.toUpperCase();
+    const sKey = 's_' + gauge;
+    const tKey = 'tier_' + gauge;
+    const hasLampData = !!(state.csvReport && state.csvReport.mode === mode);
+    const refChart = resolveSimilarTarget(mode, list);
+
+    if (!refChart) {
+      main.innerHTML = '<div class="card" style="padding:24px;text-align:center;color:var(--muted);">暂无可匹配的谱面数据。</div>';
+      return;
+    }
+
+    const res = findSimilarCharts(refChart, {
+      gauge,
+      band: state.simBand,
+      balance: state.simBalance,
+      sameLevel: state.simSameLevel,
+      scope: state.scope,
+      lampMode: hasLampData ? state.simLampMode : 'all',
+      limit: 24,
+    });
+    const refRec = getUserRecord(mode, refChart.id);
+    const axesCnt = (SIM_AXES[mode] || []).length;
+
+    const bandMeta = {
+      easier: '稍低热身 (-)',
+      same: '同级相近 (±)',
+      harder: '稍高进阶 (+)',
+    };
+    const balMeta = {
+      balanced: '均衡匹配',
+      pattern: '偏谱面相似',
+      diff: '偏难度接近',
+    };
+
+    const renderSearchMatches = (q) => {
+      const hits = searchChartsByQuery(mode, q, state.scope, 12);
+      if (!q.trim()) return '';
+      if (!hits.length) {
+        return '<div class="sim-ac-empty">未找到匹配的谱面，请尝试输入曲名或曲师关键词。</div>';
+      }
+      return hits.map((c) => `
+        <button type="button" class="sim-ac-item" data-pick-id="${esc(c.id)}">
+          <div class="sim-ac-left">
+            <span class="pill diff-${c.dChar}">${c.diff} ★${c.lv}</span>
+            <span class="sim-ac-title truncate">${esc(c.title)}</span>
+            ${!c.ac ? '<span class="chip-old">旧</span>' : ''}
+          </div>
+          <div class="sim-ac-right mono">
+            <span class="tier-badge ${tierCls(c[tKey])}">${c[tKey]}</span>
+            <span>${c[sKey].toFixed(1)}</span>
+          </div>
+        </button>
+      `).join('');
+    };
+
+    const cardsHtml = res.items.length ? res.items.map((item, idx) => {
+      const c = item.chart;
+      const pct = Math.round(item.patSim * 100);
+      const diffPct = Math.round(item.diffProx * 100);
+      const dInfo = formatDeltaCp(item.dCp);
+      const rec = getUserRecord(mode, c.id);
+      const isSel = c.id === state.selectedId;
+      const lvCls = c.lv !== refChart.lv ? 'sim-lv-cross' : '';
+      const optPill = (c.optShort && c.optShort !== '-' && c.optGain >= (isDp ? 0.03 : 0.04))
+        ? `<span class="${isDp ? 'chip-opt' : 'chip-opt-sp'}">${esc(c.optShort)}</span>` : '';
+      const practiceMini = !isDp ? renderPracticeLink(c, true) : '';
+
+      return `
+        <div class="card sim-card ${isSel ? 'is-selected' : ''}" data-sim-cid="${esc(c.id)}" role="button" tabindex="0">
+          <div class="sim-card-top">
+            <div class="sim-card-id">
+              <span class="sim-rank mono">#${String(idx + 1).padStart(2, '0')}</span>
+              <span class="pill diff-${c.dChar} ${lvCls}">${c.diff} ★${c.lv}</span>
+              <span class="sim-card-title truncate" title="${esc(c.title)}">${esc(c.title)}</span>
+              ${optPill}
+              ${!c.ac ? '<span class="chip-old">旧</span>' : ''}
+              ${rec ? renderLampBadge(rec.lampMeta) : ''}
+            </div>
+            <div class="sim-card-scores mono">
+              <span class="tier-badge ${tierCls(c[tKey])}" title="${gUpper} 档位">${c[tKey]}</span>
+              <span class="sim-cp-val" title="${gUpper} 综合难度指数">${c[sKey].toFixed(1)}</span>
+              <span class="sim-dcp-pill ${dInfo.cls}" title="相对基准曲的 ${gUpper} 难度差 (${dInfo.text} CP · 难度接近度 ${diffPct}%)">${dInfo.text}</span>
+              <span class="sim-pct-pill ${simPctClass(pct)}" title="物理谱面综合相似度 ${pct}%">相似 ${pct}%</span>
+            </div>
+          </div>
+
+          <div class="sim-card-mid">
+            <div class="sim-meter-wrap" title="谱面物理相似度 ${pct}% · 难度接近度 ${diffPct}%">
+              <span class="sim-meter-track"><span class="sim-meter-fill ${simPctClass(pct)}" style="width:${Math.max(12, Math.min(100, pct))}%;"></span></span>
+            </div>
+            <div class="sim-reasons">
+              ${item.reasons.map((r) => `<span class="sim-reason-tag">${esc(r)}</span>`).join('')}
+              <span class="sim-tex-meta mono">BPM ${esc(c.bpm)} · ${c.notes}N · ${c.avgNps.toFixed(1)}/s${item.diffNote ? ' · ' + esc(item.diffNote) : ''}</span>
+            </div>
+          </div>
+
+          <div class="sim-card-foot">
+            <span class="sim-card-sub truncate">${esc(c.artist)} · ${esc(c.verCode)} ${esc(c.ver)}</span>
+            <div class="sim-card-actions">
+              <button type="button" class="btn btn-sm sim-pivot-btn" data-pivot-id="${esc(c.id)}" title="以这首谱面作为新的基准曲重新匹配">设为基准</button>
+              ${practiceMini}
+              <a href="${esc(c.url)}" target="_blank" rel="noopener" class="sim-ext-link" title="在 Textage 查看谱面">谱面 ↗</a>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('') : `
+      <div class="card" style="padding:26px;text-align:center;color:var(--muted);">
+        当前筛选条件下暂无符合条件的相似谱面。可尝试切回「同级相近」、关闭「仅同星级」或切换个人清灯筛选。
+      </div>
+    `;
+
+    main.innerHTML = `
+      <div class="card sim-hero-card">
+        <div class="sim-hero-top">
+          <div class="sim-hero-head">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <span class="sim-hero-kicker">基准谱面 · 按 ${gUpper} 匹配</span>
+              <span class="pill diff-${refChart.dChar}">${refChart.diff} ★${refChart.lv}</span>
+              <span class="tier-badge ${tierCls(refChart[tKey])}">${refChart[tKey]}</span>
+              <span class="mono sim-hero-cp">CP ${refChart[sKey].toFixed(1)}</span>
+              ${refRec ? renderLampBadge(refRec.lampMeta) : ''}
+              ${!refChart.ac ? '<span class="chip-old">非AC</span>' : ''}
+            </div>
+            <h2 class="sim-hero-title">${esc(refChart.title)}</h2>
+            <div class="sim-hero-meta">
+              <span>${esc(refChart.artist)} · ${esc(refChart.verCode)} ${esc(refChart.ver)}</span>
+              <span class="mono">· BPM ${esc(refChart.bpm)} · ${refChart.notes}N · ${refChart.avgNps.toFixed(1)}/s</span>
+              <span>· ${esc(refChart.tags.join(' / '))}</span>
+            </div>
+          </div>
+
+          <div class="sim-picker-wrap">
+            <label class="sim-picker-label" for="sim-target-search">更换基准曲目（全星级 ★1–★12 搜索）</label>
+            <div class="sim-ac-box">
+              <input id="sim-target-search" class="text-input sim-ac-input" type="search" autocomplete="off"
+                value="${esc(state.simSearch)}" placeholder="输入曲名 / 曲师切换基准谱面..." />
+              <div id="sim-search-dropdown" class="sim-ac-dropdown ${state.simSearch.trim() ? '' : 'hidden'}">
+                ${renderSearchMatches(state.simSearch)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sim-ctrl-strip">
+          <div class="sim-ctrl-group">
+            <span class="sim-ctrl-lbl">难度定位</span>
+            <div class="seg-group" role="group" aria-label="目标难度定位">
+              ${['easier', 'same', 'harder'].map((b) => `
+                <button type="button" class="seg-btn ${state.simBand === b ? 'active' : ''}" data-sim-band="${b}">${bandMeta[b]}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="sim-ctrl-group">
+            <span class="sim-ctrl-lbl">匹配侧重</span>
+            <div class="seg-group" role="group" aria-label="相似度与难度权重">
+              ${['balanced', 'pattern', 'diff'].map((b) => `
+                <button type="button" class="seg-btn ${state.simBalance === b ? 'active' : ''}" data-sim-bal="${b}">${balMeta[b]}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="sim-ctrl-group">
+            <span class="sim-ctrl-lbl">星级范围</span>
+            <div class="seg-group" role="group" aria-label="星级匹配范围">
+              <button type="button" class="seg-btn ${!state.simSameLevel ? 'active' : ''}" data-sim-lv="adj">允许邻级 (±1★)</button>
+              <button type="button" class="seg-btn ${state.simSameLevel ? 'active' : ''}" data-sim-lv="same">仅 ★${refChart.lv}</button>
+            </div>
+          </div>
+
+          ${hasLampData ? `
+            <div class="sim-ctrl-group">
+              <span class="sim-ctrl-lbl">个人灯</span>
+              <div class="seg-group" role="group" aria-label="个人清灯状态筛选">
+                <button type="button" class="seg-btn ${state.simLampMode === 'all' ? 'active' : ''}" data-sim-lamp="all">全部</button>
+                <button type="button" class="seg-btn ${state.simLampMode === 'unclear' ? 'active' : ''}" data-sim-lamp="unclear">仅未过 ${gUpper}</button>
+                <button type="button" class="seg-btn ${state.simLampMode === 'unplayed' ? 'active' : ''}" data-sim-lamp="unplayed">仅未玩</button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="sim-hero-foot">
+          <span>基于 <b>${axesCnt} 维</b>物理谱面特征（乱打/同时押/阶段/纵连/皿/CN/变速/BPM/密度曲线）与 <b>${gUpper}</b> 自适应难度带宽（±${res.sigma.toFixed(1)} CP）联合排序，已自动去重同曲不同难度。</span>
+          <span class="sim-hero-tip">点击下方任意谱面可叠加对比八维雷达</span>
+        </div>
+      </div>
+
+      <div class="sim-view-list">
+        ${cardsHtml}
+      </div>
+    `;
+
+    // Bind live autocomplete picker without losing input focus
+    const inp = main.querySelector('#sim-target-search');
+    const dd = main.querySelector('#sim-search-dropdown');
+    const pickRefChart = (cid) => {
+      if (!CHART_BY_ID[mode].has(cid)) return;
+      state.simTargetByMode[mode] = cid;
+      state.simSearch = '';
+      state.selectedId = cid;
+      state.simCompareId = null;
+      state.simCompareMode = null;
+      state.insHistory = [];
+      renderSimilarView(list);
+      renderInspector();
+    };
+    const bindDdClicks = () => {
+      if (!dd) return;
+      dd.querySelectorAll('[data-pick-id]').forEach((btn) => {
+        btn.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          pickRefChart(btn.dataset.pickId);
+        });
+      });
+    };
+    bindDdClicks();
+    if (inp && dd) {
+      inp.addEventListener('input', () => {
+        state.simSearch = inp.value;
+        const html = renderSearchMatches(state.simSearch);
+        dd.innerHTML = html;
+        dd.classList.toggle('hidden', !state.simSearch.trim());
+        bindDdClicks();
+      });
+      inp.addEventListener('focus', () => {
+        if (inp.value.trim()) {
+          dd.innerHTML = renderSearchMatches(inp.value);
+          dd.classList.remove('hidden');
+          bindDdClicks();
+        }
+      });
+      inp.addEventListener('blur', () => {
+        setTimeout(() => dd.classList.add('hidden'), 140);
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          dd.classList.add('hidden');
+          inp.blur();
+        } else if (e.key === 'Enter') {
+          const first = dd.querySelector('[data-pick-id]');
+          if (first) {
+            e.preventDefault();
+            pickRefChart(first.dataset.pickId);
+          }
+        }
+      });
+    }
+
+    // Bind control strip toggles
+    main.querySelectorAll('[data-sim-band]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.simBand === btn.dataset.simBand) return;
+        state.simBand = btn.dataset.simBand;
+        persistUiPrefs();
+        renderSimilarView(list);
+        renderInspector();
+      });
+    });
+    main.querySelectorAll('[data-sim-bal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.simBalance === btn.dataset.simBal) return;
+        state.simBalance = btn.dataset.simBal;
+        persistUiPrefs();
+        renderSimilarView(list);
+      });
+    });
+    main.querySelectorAll('[data-sim-lv]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.simLv === 'same';
+        if (state.simSameLevel === next) return;
+        state.simSameLevel = next;
+        persistUiPrefs();
+        renderSimilarView(list);
+        renderInspector();
+      });
+    });
+    main.querySelectorAll('[data-sim-lamp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.simLampMode === btn.dataset.simLamp) return;
+        state.simLampMode = btn.dataset.simLamp;
+        persistUiPrefs();
+        renderSimilarView(list);
+        renderInspector();
+      });
+    });
+
+    // Bind pivot & inspect actions on cards
+    main.querySelectorAll('.sim-pivot-btn').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        pickRefChart(btn.dataset.pivotId);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    });
+    main.querySelectorAll('.sim-card a').forEach((a) => {
+      a.addEventListener('click', (e) => e.stopPropagation());
+    });
+    main.querySelectorAll('.sim-card').forEach((card) => {
+      const openItem = () => {
+        const cid = card.dataset.simCid;
+        if (!cid) return;
+        main.querySelectorAll('.sim-card.is-selected').forEach((x) => x.classList.remove('is-selected'));
+        card.classList.add('is-selected');
+        state.simCompareMode = mode;
+        state.simCompareId = refChart.id;
+        state.simCompareEnabled = true;
+        state.insHistory = [];
+        selectChart(cid, true, { preserveCompare: true });
+      };
+      card.addEventListener('click', openItem);
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openItem();
+        }
+      });
+    });
+  }
+
+  function renderRadarSvg(vals, mode, baselineRing, compareVals) {
     const cfg = RADAR_CFG[mode];
     const cx = 148, cy = 108, R = 68, n = 8;
     const pt = (i, r) => {
@@ -2079,6 +2783,11 @@
       const anchor = Math.abs(lx - cx) < 8 ? 'middle' : (lx > cx ? 'start' : 'end');
       labels += `<text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="${anchor}" font-size="9.5" fill="currentColor" opacity="0.86">${cfg.labels[i]}</text>`;
     }
+    let compareLayer = '';
+    if (Array.isArray(compareVals) && compareVals.length === n) {
+      const cmpPts = compareVals.map((v, i) => pt(i, R * Math.max(0.06, Math.min(1, v / 100))).map((x) => x.toFixed(1)).join(',')).join(' ');
+      compareLayer = `<polygon points="${cmpPts}" fill="rgba(245, 158, 11, 0.11)" stroke="#f59e0b" stroke-dasharray="4 3" stroke-width="1.75" opacity="0.92" />`;
+    }
     const polyPts = vals.map((v, i) => pt(i, R * Math.max(0.06, Math.min(1, v / 100))).map((x) => x.toFixed(1)).join(',')).join(' ');
     const dots = vals.map((v, i) => {
       const [dx, dy] = pt(i, R * Math.max(0.06, Math.min(1, v / 100)));
@@ -2089,7 +2798,7 @@
     const stroke = baselineRing ? '#f59e0b' : cfg.stroke;
     return `
       <svg viewBox="0 0 296 216" style="width:100%;height:206px;display:block;">
-        ${grid}${axes}
+        ${grid}${axes}${compareLayer}
         <polygon points="${polyPts}" fill="${fill}" stroke="${stroke}" stroke-width="2" />
         ${dots}${labels}
       </svg>
@@ -2538,7 +3247,33 @@
       ? '<span class="ins-action-note">自动导入 1P 源谱，练习页可切右皿</span>'
       : '';
 
+    const prevNav = state.insHistory.length ? state.insHistory[state.insHistory.length - 1] : null;
+    const prevChart = prevNav ? CHART_BY_ID[prevNav.mode]?.get(prevNav.id) : null;
+    const compareChart = (state.simCompareId && state.simCompareMode === c.mode && state.simCompareId !== c.id)
+      ? CHART_BY_ID[c.mode]?.get(state.simCompareId)
+      : null;
+    const showCompareOverlay = !!(compareChart && state.simCompareEnabled);
+
+    const navBarHtml = prevChart ? `
+      <div class="ins-nav-bar">
+        <button type="button" class="btn btn-sm ins-back-btn" title="返回上一首查看的谱面">← 返回 ${esc(prevChart.title)} [${prevChart.diff}]</button>
+      </div>
+    ` : '';
+
+    const radarCompareBar = compareChart ? `
+      <div class="radar-cmp-bar">
+        <span class="radar-cmp-legend">
+          <span class="radar-cmp-swatch"></span>
+          <span class="truncate">虚线对比：<b>${esc(compareChart.title)}</b> [${compareChart.diff}]</span>
+        </span>
+        <button type="button" class="radar-cmp-toggle" data-toggle-cmp="1">${showCompareOverlay ? '隐藏虚线' : '显示对比'}</button>
+      </div>
+    ` : '';
+
+    const simCardHtml = renderInspectorSimilarCard(c, isWide);
+
     return `
+      ${navBarHtml}
       <div class="ins-head">
         <div style="min-width:0;flex:1;">
           <div class="ins-badges">
@@ -2555,6 +3290,7 @@
       <div class="ins-action-row">
         ${practiceBtnHtml}
         <a href="${esc(c.url)}" target="_blank" rel="noopener" class="btn btn-sm">${textageBtnLabel}</a>
+        <button type="button" class="btn btn-sm ins-open-sim-btn" data-mode="${c.mode}" data-cid="${esc(c.id)}" title="在主视图展开完整相似谱面推荐榜">找相似</button>
         ${expandBtnHtml}
         ${sidePracticeNote}
       </div>
@@ -2592,23 +3328,162 @@
       </div>
 
       <div>
-        <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">
+        <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;gap:6px;">
           <span style="font-weight:700;">${isDp ? 'DP 八维平衡能力雷达' : 'SP 八维平衡能力雷达'} (0–100)</span>
-          <span style="color:var(--muted);">${esc(c.tags.join(' / '))}</span>
+          <span class="truncate" style="color:var(--muted);">${esc(c.tags.join(' / '))}</span>
         </div>
         <div class="inset-box">
-          ${renderRadarSvg(c.radar, c.mode, null)}
+          ${radarCompareBar}
+          ${renderRadarSvg(c.radar, c.mode, null, showCompareOverlay ? compareChart.radar : null)}
           <div class="radar-legend-grid mono">
-            ${c.radar.map((v, i) => `<div style="display:flex;justify-content:space-between;padding:0 3px;"><span class="truncate" style="color:var(--muted);">${cfg.labels[i].split('/')[0]}</span><b style="color:${cfg.cols[i]};">${v}</b></div>`).join('')}
+            ${c.radar.map((v, i) => {
+              const cmpDelta = showCompareOverlay ? (v - compareChart.radar[i]) : null;
+              const deltaHtml = (cmpDelta !== null && Math.abs(cmpDelta) >= 3)
+                ? `<span class="radar-cmp-diff ${cmpDelta > 0 ? 'pos' : 'neg'}">${cmpDelta > 0 ? '+' : ''}${cmpDelta}</span>`
+                : '';
+              return `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:2px;padding:0 3px;"><span class="truncate" style="color:var(--muted);">${cfg.labels[i].split('/')[0]}</span><span style="white-space:nowrap;"><b style="color:${cfg.cols[i]};">${v}</b>${deltaHtml}</span></div>`;
+            }).join('')}
           </div>
         </div>
       </div>
+
+      ${simCardHtml}
     `;
+  }
+
+  function renderInspectorSimilarCard(c, isWide) {
+    if (!c || !c.simVec) return '';
+    const isDp = c.mode === 'dp';
+    const gauge = state.tab === 'csv'
+      ? (state.csvTargetGauge || state.csvReport?.evalGauge || 'hc')
+      : (state.gauge || 'hc');
+    const gUpper = gauge.toUpperCase();
+    const sKey = 's_' + gauge;
+    const tKey = 'tier_' + gauge;
+    const hasLampData = !!(state.csvReport && state.csvReport.mode === c.mode);
+    const defaultCount = isWide ? 8 : 6;
+    const shownLimit = state.simInsExpanded ? 12 : defaultCount;
+
+    const res = findSimilarCharts(c, {
+      gauge,
+      band: state.simBand,
+      balance: state.simBalance,
+      sameLevel: state.simSameLevel,
+      scope: state.scope,
+      lampMode: hasLampData ? state.simLampMode : 'all',
+      limit: 12,
+    });
+    const shown = res.items.slice(0, shownLimit);
+    const hasMore = res.items.length > defaultCount;
+
+    const listHtml = shown.length ? `
+      <div class="sim-ins-list ${isWide ? 'is-wide' : ''}">
+        ${shown.map((item) => {
+          const ch = item.chart;
+          const pct = Math.round(item.patSim * 100);
+          const dInfo = formatDeltaCp(item.dCp);
+          const rec = getUserRecord(c.mode, ch.id);
+          const lvTag = ch.lv !== c.lv ? `<span class="sim-ins-lv mono">★${ch.lv}</span>` : '';
+          const optTag = (ch.optShort && ch.optShort !== '-' && ch.optGain >= (isDp ? 0.03 : 0.04))
+            ? `<span class="${isDp ? 'chip-opt' : 'chip-opt-sp'}">${esc(ch.optShort)}</span>` : '';
+          const playLink = !isDp ? renderPracticeLink(ch, true) : '';
+          return `
+            <div class="sim-ins-item" data-sim-jump="${esc(ch.id)}" data-sim-mode="${c.mode}" role="button" tabindex="0"
+              title="点击查看 ${esc(ch.title)} [${ch.diff} ★${ch.lv}] 并叠加对比八维雷达 · ${gUpper} CP ${ch[sKey].toFixed(1)} (${dInfo.text}) · 相似度 ${pct}%">
+              <div class="sim-ins-row1">
+                <div class="sim-ins-name">
+                  <span class="diff-${ch.dChar} mono" style="font-weight:800;font-size:11px;flex-shrink:0;">${ch.dChar === 'L' ? '†' : ch.dChar}</span>
+                  ${lvTag}
+                  <span class="sim-ins-title truncate">${esc(ch.title)}</span>
+                  ${rec ? renderLampBadge(rec.lampMeta) : ''}
+                </div>
+                <div class="sim-ins-right mono">
+                  <span class="tier-badge ${tierCls(ch[tKey])}">${ch[tKey]}</span>
+                  <span class="sim-dcp-pill ${dInfo.cls}">${dInfo.text}</span>
+                  <span class="sim-pct-pill ${simPctClass(pct)}">${pct}%</span>
+                </div>
+              </div>
+              <div class="sim-ins-row2">
+                <span class="sim-ins-reasons truncate">${esc(item.reasons.join(' · '))}</span>
+                <span class="sim-ins-meta mono">${esc(ch.bpm)} BPM${optTag ? ' ' : ''}${optTag}${playLink}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    ` : `
+      <div class="sim-ins-empty">当前筛选下暂无匹配的相似谱面，可切换难度定位或关闭「仅同★/仅未过」。</div>
+    `;
+
+    return `
+      <div class="sim-ins-section">
+        <div class="sim-ins-head">
+          <div class="sim-ins-head-left">
+            <span class="sim-ins-title-lbl">相似谱面推荐</span>
+            <span class="sim-ins-gauge-badge mono" title="按当前 ${gUpper} 血条难度邻域 (±${res.sigma.toFixed(1)} CP) 与谱面特征联合匹配">${gUpper}</span>
+          </div>
+          <div class="bpl-tabs" role="tablist" aria-label="相似谱面难度定位">
+            <button type="button" class="bpl-tab ${state.simBand === 'easier' ? 'active' : ''}" data-ins-sim-band="easier" title="略低于当前谱面的热身同型曲">稍低</button>
+            <button type="button" class="bpl-tab ${state.simBand === 'same' ? 'active' : ''}" data-ins-sim-band="same" title="难度最相近的同级同型曲">同级</button>
+            <button type="button" class="bpl-tab ${state.simBand === 'harder' ? 'active' : ''}" data-ins-sim-band="harder" title="略高于当前谱面的进阶同型曲">稍高</button>
+          </div>
+        </div>
+        <div class="sim-ins-subbar">
+          <div class="sim-ins-toggles">
+            <button type="button" class="sim-mini-toggle ${state.simSameLevel ? 'active' : ''}" data-ins-sim-lv="1" title="仅在 ★${c.lv} 同星级内匹配">仅 ★${c.lv}</button>
+            ${hasLampData ? `<button type="button" class="sim-mini-toggle ${state.simLampMode === 'unclear' ? 'active' : ''}" data-ins-sim-unclear="1" title="仅推荐尚未 ${gUpper} 通关的同型谱面">仅未过 ${gUpper}</button>` : ''}
+          </div>
+          <button type="button" class="sim-full-link" data-open-full-sim="${esc(c.id)}" data-sim-mode="${c.mode}">完整相似榜 →</button>
+        </div>
+        ${listHtml}
+        ${hasMore ? `
+          <button type="button" class="btn btn-sm sim-more-btn" data-ins-sim-more="1">
+            ${state.simInsExpanded ? `收起到前 ${defaultCount} 首 ▴` : `展开更多相似谱面 (${res.items.length}) ▾`}
+          </button>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function openFullSimilarForChart(mode, chartId) {
+    const m = mode === 'dp' ? 'dp' : 'sp';
+    if (!CHART_BY_ID[m]?.has(chartId)) return;
+    closeChartModal();
+    state.tab = m;
+    state.lastExplorerMode = m;
+    state.levels = new Set(state.levelsByMode[m]);
+    state.tag = state.tagByMode[m] || 'ALL';
+    state.view = 'similar';
+    state.simTargetByMode[m] = chartId;
+    state.selectedId = chartId;
+    state.simCompareId = null;
+    state.simCompareMode = null;
+    state.insHistory = [];
+    state.simSearch = '';
+    try { history.replaceState(null, '', '#' + m); } catch (_) {}
+    renderAll();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   let helpTipOutsideBound = false;
   function bindInspectorInteractive(container, modalCtx) {
     if (!container) return;
+    const rerenderSelf = () => {
+      if (modalCtx && modalCtx.modalMode && modalCtx.modalChartId) {
+        const ch = CHART_BY_ID[modalCtx.modalMode]?.get(modalCtx.modalChartId);
+        if (ch) {
+          container.innerHTML = buildInspectorHtml(ch, true);
+          bindInspectorInteractive(container, modalCtx);
+        }
+        if (state.tab !== 'csv' && state.selectedId) renderInspector();
+      } else {
+        renderInspector();
+      }
+      if (state.tab !== 'csv' && state.view === 'similar') {
+        renderSimilarView([]);
+      }
+    };
+
     const sel = container.querySelector('.ins-grip-select');
     if (sel) {
       sel.addEventListener('change', (e) => setSpStyle(e.target.value, modalCtx));
@@ -2616,9 +3491,119 @@
     const expBtn = container.querySelector('.ins-expand-btn');
     if (expBtn) {
       expBtn.addEventListener('click', () => {
-        openChartModal(expBtn.dataset.mode, expBtn.dataset.cid);
+        openChartModal(expBtn.dataset.mode, expBtn.dataset.cid, { fromExpand: true });
       });
     }
+    container.querySelectorAll('.ins-open-sim-btn, .sim-full-link').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.mode || btn.dataset.simMode || activeExplorerMode();
+        const cid = btn.dataset.cid || btn.dataset.openFullSim;
+        openFullSimilarForChart(mode, cid);
+      });
+    });
+    const backBtn = container.querySelector('.ins-back-btn');
+    if (backBtn) {
+      backBtn.addEventListener('click', () => {
+        const prev = state.insHistory.pop();
+        if (!prev) return;
+        const parentNav = state.insHistory.length ? state.insHistory[state.insHistory.length - 1] : null;
+        state.simCompareId = parentNav ? parentNav.id : null;
+        state.simCompareMode = parentNav ? parentNav.mode : null;
+        state.simInsExpanded = false;
+        if (modalCtx) {
+          openChartModal(prev.mode, prev.id, { preserveHistory: true });
+          if (state.tab !== 'csv' && activeExplorerMode() === prev.mode) {
+            state.selectedId = prev.id;
+            renderInspector();
+          }
+        } else {
+          selectChart(prev.id, false, { preserveCompare: true, preserveHistory: true });
+          const panel = document.getElementById('inspector');
+          if (panel) panel.scrollTop = 0;
+        }
+      });
+    }
+    const cmpBtn = container.querySelector('[data-toggle-cmp]');
+    if (cmpBtn) {
+      cmpBtn.addEventListener('click', () => {
+        state.simCompareEnabled = !state.simCompareEnabled;
+        rerenderSelf();
+      });
+    }
+    container.querySelectorAll('[data-ins-sim-band]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.insSimBand;
+        if (state.simBand === next) return;
+        state.simBand = next;
+        persistUiPrefs();
+        rerenderSelf();
+      });
+    });
+    const lvTog = container.querySelector('[data-ins-sim-lv]');
+    if (lvTog) {
+      lvTog.addEventListener('click', () => {
+        state.simSameLevel = !state.simSameLevel;
+        persistUiPrefs();
+        rerenderSelf();
+      });
+    }
+    const unclTog = container.querySelector('[data-ins-sim-unclear]');
+    if (unclTog) {
+      unclTog.addEventListener('click', () => {
+        state.simLampMode = state.simLampMode === 'unclear' ? 'all' : 'unclear';
+        persistUiPrefs();
+        rerenderSelf();
+      });
+    }
+    const moreBtn = container.querySelector('[data-ins-sim-more]');
+    if (moreBtn) {
+      moreBtn.addEventListener('click', () => {
+        state.simInsExpanded = !state.simInsExpanded;
+        rerenderSelf();
+      });
+    }
+    container.querySelectorAll('.sim-ins-item a').forEach((a) => {
+      a.addEventListener('click', (e) => e.stopPropagation());
+    });
+    container.querySelectorAll('.sim-ins-item').forEach((el) => {
+      const jump = () => {
+        const nextId = el.dataset.simJump;
+        const m = el.dataset.simMode || activeExplorerMode();
+        if (!nextId || !CHART_BY_ID[m]?.has(nextId)) return;
+        const curId = modalCtx ? modalCtx.modalChartId : state.selectedId;
+        const curMode = modalCtx ? modalCtx.modalMode : activeExplorerMode();
+        if (curId && curId !== nextId) {
+          state.insHistory.push({ mode: curMode, id: curId });
+          if (state.insHistory.length > 12) state.insHistory.shift();
+          state.simCompareMode = curMode;
+          state.simCompareId = curId;
+          state.simCompareEnabled = true;
+        }
+        state.simInsExpanded = false;
+        if (modalCtx) {
+          openChartModal(m, nextId, { preserveHistory: true });
+          if (state.tab !== 'csv' && activeExplorerMode() === m) {
+            state.selectedId = nextId;
+            renderInspector();
+          }
+        } else {
+          selectChart(nextId, false, { preserveCompare: true, preserveHistory: true });
+          document.querySelectorAll('.chip.selected').forEach((x) => x.classList.remove('selected'));
+          const matchedChip = document.querySelector(`.chip[data-id="${CSS.escape ? CSS.escape(nextId) : nextId}"]`);
+          if (matchedChip) matchedChip.classList.add('selected');
+          const panel = document.getElementById('inspector');
+          if (panel) panel.scrollTop = 0;
+        }
+      };
+      el.addEventListener('click', jump);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          jump();
+        }
+      });
+    });
+
     container.querySelectorAll('[data-curve-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextTab = btn.dataset.curveTab === 'pressure' ? 'pressure' : 'bpl';
@@ -2719,11 +3704,19 @@
     bindInspectorInteractive(panel, null);
   }
 
-  function selectChart(chartId, openPopup) {
+  function selectChart(chartId, openPopup, opts) {
+    if (!(opts && opts.preserveHistory)) {
+      state.insHistory = [];
+    }
+    if (!(opts && opts.preserveCompare)) {
+      state.simCompareId = null;
+      state.simCompareMode = null;
+    }
+    state.simInsExpanded = false;
     state.selectedId = chartId;
     renderInspector();
     if (openPopup && isCompactInspector()) {
-      openChartModal(activeExplorerMode(), chartId);
+      openChartModal(activeExplorerMode(), chartId, { fromExpand: true });
     }
   }
 
@@ -2732,9 +3725,15 @@
     return !!(m && !m.classList.contains('hidden'));
   }
 
-  function openChartModal(mode, chartId) {
+  function openChartModal(mode, chartId, opts) {
     const c = CHART_BY_ID[mode].get(chartId);
     if (!c) return;
+    if (!(opts && (opts.preserveHistory || opts.fromExpand))) {
+      state.insHistory = [];
+      state.simCompareId = null;
+      state.simCompareMode = null;
+      state.simInsExpanded = false;
+    }
     hideLampTooltip();
     const body = document.getElementById('modal-inspector-body');
     const card = document.getElementById('chart-modal-card');
@@ -5468,7 +6467,13 @@
     const list = applyCpRangeFilter(preCpList);
     renderKpis(list);
 
-    if (!state.selectedId || !list.some((x) => x.id === state.selectedId)) {
+    const mode = activeExplorerMode();
+    if (state.view === 'similar') {
+      const refChart = resolveSimilarTarget(mode, list);
+      if (!state.selectedId || !CHART_BY_ID[mode].has(state.selectedId)) {
+        state.selectedId = refChart ? refChart.id : null;
+      }
+    } else if (!state.selectedId || !list.some((x) => x.id === state.selectedId)) {
       const gKey = 's_' + state.gauge;
       const top = [...list].sort((a, b) => b[gKey] - a[gKey])[0];
       state.selectedId = top ? top.id : null;
@@ -5501,6 +6506,9 @@
       const prev = state.tab;
       state.tab = next;
       state.selectedId = null;
+      state.insHistory = [];
+      state.simCompareId = null;
+      state.simCompareMode = null;
       if ((next === 'sp' || next === 'dp') && prev !== next) {
         const switchedExplorerMode = state.lastExplorerMode !== next;
         state.lastExplorerMode = next;
@@ -5597,7 +6605,16 @@
     });
     document.querySelectorAll('.v-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.view = btn.dataset.v;
+        const nextView = btn.dataset.v;
+        if (nextView === 'similar' && state.view !== 'similar') {
+          const mode = activeExplorerMode();
+          if (state.selectedId && CHART_BY_ID[mode]?.has(state.selectedId)) {
+            state.simTargetByMode[mode] = state.selectedId;
+          }
+          state.simCompareId = null;
+          state.simCompareMode = null;
+        }
+        state.view = nextView;
         state.tablePage = 1;
         renderAll();
       });
@@ -5696,6 +6713,7 @@
     DATASETS.dp = unpackCharts(P.dp, 'dp');
     CHART_BY_ID.sp = new Map(DATASETS.sp.map((c) => [c.id, c]));
     CHART_BY_ID.dp = new Map(DATASETS.dp.map((c) => [c.id, c]));
+    initSimData(P.sim);
 
     loadUiPrefs();
 
