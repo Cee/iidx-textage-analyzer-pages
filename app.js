@@ -3705,6 +3705,7 @@
   }
 
   function selectChart(chartId, openPopup, opts) {
+    const changed = state.selectedId !== chartId;
     if (!(opts && opts.preserveHistory)) {
       state.insHistory = [];
     }
@@ -3715,6 +3716,10 @@
     state.simInsExpanded = false;
     state.selectedId = chartId;
     renderInspector();
+    if (changed) {
+      const panel = document.getElementById('inspector');
+      if (panel) panel.scrollTop = 0;
+    }
     if (openPopup && isCompactInspector()) {
       openChartModal(activeExplorerMode(), chartId, { fromExpand: true });
     }

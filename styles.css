@@ -683,10 +683,30 @@ a:hover { text-decoration: underline; }
 .inspector-panel {
   position: sticky;
   top: 14px;
+  max-height: calc(100vh - 28px);
+  max-height: calc(100dvh - 28px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.inspector-panel::-webkit-scrollbar {
+  width: 6px;
+}
+.inspector-panel::-webkit-scrollbar-track {
+  background: transparent;
+}
+.inspector-panel::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+.inspector-panel::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
 }
 
 /* Tier Badges & Difficulty Colors */
